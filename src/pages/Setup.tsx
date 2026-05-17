@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 
 import { Button, Input, Label } from '../components/ui/basic';
 import { branding } from '../config/branding';
@@ -50,6 +51,7 @@ const MODES: { value: BusinessMode; label: string; desc: string; icon: string }[
 
 export default function Setup() {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const [step, setStep] = useState<Step>(1);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -92,8 +94,13 @@ export default function Setup() {
   const finish = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
-    if (!admin.username.trim() || !admin.name.trim()) {
-      setError('Admin name and username are required.');
+    // Validate one field at a time so the message names the missing one.
+    if (!admin.name.trim()) {
+      setError('Your name is required.');
+      return;
+    }
+    if (!admin.username.trim()) {
+      setError('Username is required.');
       return;
     }
     if (admin.pin.length < 4) {
@@ -122,9 +129,13 @@ export default function Setup() {
         role: 'admin',
       });
 
-      // 3. Flip the gate. After this, the SetupGate in App.tsx will let users
-      //    through to /login on next navigation.
+      // 3. Flip the gate.
       await updateSetting('setup_complete', 'true');
+
+      // 4. Invalidate the SetupGate query so the next render re-checks the DB
+      //    instead of relying on its initial-mount value (the bug that bounced
+      //    users back to Step 1 after a successful submit).
+      await qc.invalidateQueries({ queryKey: ['setup-complete'] });
 
       navigate('/login', { replace: true });
     } catch (e: unknown) {
@@ -238,12 +249,12 @@ function Step1Org({
   setOrg,
 }: {
   org: OrgDetails;
-  setOrg: (next: OrgDetails) => void;
+  setOrg: Dispatch<SetStateAction<OrgDetails>>;
 }) {
   const bind =
     (k: keyof OrgDetails) =>
     (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-      setOrg({ ...org, [k]: e.target.value });
+      setOrg((prev) => ({ ...prev, [k]: e.target.value }));
 
   return (
     <div className="space-y-4">
@@ -347,12 +358,12 @@ function Step3Admin({
   setAdmin,
 }: {
   admin: AdminAccount;
-  setAdmin: (next: AdminAccount) => void;
+  setAdmin: Dispatch<SetStateAction<AdminAccount>>;
 }) {
   const bind =
     (k: keyof AdminAccount) =>
     (e: React.ChangeEvent<HTMLInputElement>) =>
-      setAdmin({ ...admin, [k]: e.target.value });
+      setAdmin((prev) => ({ ...prev, [k]: e.target.value }));
 
   return (
     <div className="space-y-4">

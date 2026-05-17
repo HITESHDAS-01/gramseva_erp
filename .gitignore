@@ -9,3 +9,7 @@ coverage/
 
 # Tauri
 src-tauri/target/
+
+# Claude Code workspace artifacts (worktrees, session blueprint)
+.claude/
+CLAUDE.md

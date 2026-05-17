@@ -1,10 +1,11 @@
-import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, lazy, type ReactNode } from 'react';
 import {
   Navigate,
   Outlet,
   useLocation,
   type RouteObject,
 } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 
 import { AuthProvider, useAuth } from './lib/AuthContext';
 import { isSetupComplete } from './lib/tauriClient';
@@ -74,29 +75,21 @@ function FullPageLoader() {
 }
 
 /**
- * One-time setup gate. Runs `isSetupComplete()` on mount; redirects to /setup
- * until the wizard has been finished. /setup itself is exempt so the wizard
- * can render.
+ * One-time setup gate. Reads `isSetupComplete()` via TanStack Query so the
+ * Setup wizard can invalidate `['setup-complete']` after finishing and have
+ * this gate re-check — otherwise the local state would stay stale and bounce
+ * the user back to /setup after a successful first-run.
  */
 function SetupGate({ children }: { children: ReactNode }) {
-  const [ready, setReady] = useState<boolean | null>(null);
+  const { data: ready, isLoading } = useQuery({
+    queryKey: ['setup-complete'],
+    queryFn: isSetupComplete,
+    staleTime: Infinity,
+    retry: false,
+  });
   const location = useLocation();
 
-  useEffect(() => {
-    let cancelled = false;
-    isSetupComplete()
-      .then((ok) => {
-        if (!cancelled) setReady(ok);
-      })
-      .catch(() => {
-        if (!cancelled) setReady(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  if (ready === null) return <FullPageLoader />;
+  if (isLoading || ready === undefined) return <FullPageLoader />;
   if (!ready && location.pathname !== '/setup') {
     return <Navigate to="/setup" replace />;
   }
