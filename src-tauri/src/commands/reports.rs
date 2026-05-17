@@ -12,9 +12,14 @@ pub struct KPIDashboard {
     pub total_interest_earned: f64,
     pub total_penalty_collected: f64,
     pub current_month_collection: f64,
-    pub total_active_members: i64,
-    pub pending_installments: i64,
-    pub overdue_loans: i64,
+    // COUNT-derived fields: surfaced as f64 (CAST AS REAL in SQL) so they
+    // share the same number type as the SUM-derived fields. SQLite returns
+    // INTEGER for COUNT by default and sqlx refuses to coerce INTEGER into
+    // a Rust f64 binding — keeping these uniform avoids a class of runtime
+    // type-mismatch errors.
+    pub total_active_members: f64,
+    pub pending_installments: f64,
+    pub overdue_loans: f64,
     pub as_of: String,
 }
 
@@ -76,22 +81,24 @@ pub async fn get_dashboard_kpis(pool: State<'_, SqlitePool>) -> Result<KPIDashbo
     let today = now.format("%Y-%m-%d").to_string();
     let current_month = now.format("%Y-%m").to_string();
 
-    // Treasury = Σ(opening_bal across active accounts) + Σ(income) − Σ(expense)
+    // Treasury = Σ(opening_bal across active accounts) + Σ(income) − Σ(expense).
+    // All SUM/COUNT fallbacks use 0.0 (REAL) so sqlx doesn't reject the bind
+    // when the table is empty and the COALESCE picks the literal default.
     let (opening_total,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(opening_bal), 0) FROM accounts WHERE is_active = 1",
+        "SELECT COALESCE(SUM(opening_bal), 0.0) FROM accounts WHERE is_active = 1",
     )
     .fetch_one(&*pool)
     .await
     .map_err(|e| format!("db error: {e}"))?;
 
     let (cash_income,): (f64,) =
-        sqlx::query_as("SELECT COALESCE(SUM(amount), 0) FROM cashbook WHERE type = 'income'")
+        sqlx::query_as("SELECT COALESCE(SUM(amount), 0.0) FROM cashbook WHERE type = 'income'")
             .fetch_one(&*pool)
             .await
             .map_err(|e| format!("db error: {e}"))?;
 
     let (cash_expense,): (f64,) =
-        sqlx::query_as("SELECT COALESCE(SUM(amount), 0) FROM cashbook WHERE type = 'expense'")
+        sqlx::query_as("SELECT COALESCE(SUM(amount), 0.0) FROM cashbook WHERE type = 'expense'")
             .fetch_one(&*pool)
             .await
             .map_err(|e| format!("db error: {e}"))?;
@@ -100,7 +107,7 @@ pub async fn get_dashboard_kpis(pool: State<'_, SqlitePool>) -> Result<KPIDashbo
 
     // Outstanding principal on currently active loans.
     let (active_loans_out,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(l.amount - COALESCE(rp.paid, 0)), 0)
+        "SELECT COALESCE(SUM(l.amount - COALESCE(rp.paid, 0.0)), 0.0)
          FROM loans l
          LEFT JOIN (
             SELECT loan_id, SUM(principal_paid) AS paid
@@ -113,33 +120,35 @@ pub async fn get_dashboard_kpis(pool: State<'_, SqlitePool>) -> Result<KPIDashbo
     .map_err(|e| format!("db error: {e}"))?;
 
     let (total_interest_earned,): (f64,) =
-        sqlx::query_as("SELECT COALESCE(SUM(interest_paid), 0) FROM loan_repayments")
+        sqlx::query_as("SELECT COALESCE(SUM(interest_paid), 0.0) FROM loan_repayments")
             .fetch_one(&*pool)
             .await
             .map_err(|e| format!("db error: {e}"))?;
 
     let (total_penalty_collected,): (f64,) =
-        sqlx::query_as("SELECT COALESCE(SUM(penalty), 0) FROM transactions")
+        sqlx::query_as("SELECT COALESCE(SUM(penalty), 0.0) FROM transactions")
             .fetch_one(&*pool)
             .await
             .map_err(|e| format!("db error: {e}"))?;
 
     let (current_month_collection,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE month_for = ?",
+        "SELECT COALESCE(SUM(amount), 0.0) FROM transactions WHERE month_for = ?",
     )
     .bind(&current_month)
     .fetch_one(&*pool)
     .await
     .map_err(|e| format!("db error: {e}"))?;
 
-    let (total_active_members,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM members WHERE is_active = 1")
+    // COUNT(*) is INTEGER in SQLite; cast to REAL so the bind matches the
+    // f64 fields in KPIDashboard (uniform numeric type for the dashboard).
+    let (total_active_members,): (f64,) =
+        sqlx::query_as("SELECT CAST(COUNT(*) AS REAL) FROM members WHERE is_active = 1")
             .fetch_one(&*pool)
             .await
             .map_err(|e| format!("db error: {e}"))?;
 
-    let (pending_installments,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM members m
+    let (pending_installments,): (f64,) = sqlx::query_as(
+        "SELECT CAST(COUNT(*) AS REAL) FROM members m
          WHERE m.is_active = 1
          AND NOT EXISTS (
              SELECT 1 FROM transactions t
@@ -151,8 +160,8 @@ pub async fn get_dashboard_kpis(pool: State<'_, SqlitePool>) -> Result<KPIDashbo
     .await
     .map_err(|e| format!("db error: {e}"))?;
 
-    let (overdue_loans,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT l.id) FROM loans l
+    let (overdue_loans,): (f64,) = sqlx::query_as(
+        "SELECT CAST(COUNT(DISTINCT l.id) AS REAL) FROM loans l
          JOIN loan_schedule s ON s.loan_id = l.id
          WHERE l.status = 'active'
            AND s.is_paid = 0
@@ -185,7 +194,7 @@ pub async fn get_pl_statement(
 ) -> Result<PLStatement, String> {
     // ── Income ─────────────────────────────────────────────────────
     let (savings_collected,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(amount), 0) FROM transactions
+        "SELECT COALESCE(SUM(amount), 0.0) FROM transactions
          WHERE txn_date >= ? AND txn_date <= ?",
     )
     .bind(&from_date)
@@ -195,7 +204,7 @@ pub async fn get_pl_statement(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (interest_earned,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(interest_paid), 0) FROM loan_repayments
+        "SELECT COALESCE(SUM(interest_paid), 0.0) FROM loan_repayments
          WHERE repay_date >= ? AND repay_date <= ?",
     )
     .bind(&from_date)
@@ -205,7 +214,7 @@ pub async fn get_pl_statement(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (penalty_collected,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(penalty), 0) FROM transactions
+        "SELECT COALESCE(SUM(penalty), 0.0) FROM transactions
          WHERE txn_date >= ? AND txn_date <= ?",
     )
     .bind(&from_date)
@@ -215,7 +224,7 @@ pub async fn get_pl_statement(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (investment_returns,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(amount), 0) FROM investment_returns
+        "SELECT COALESCE(SUM(amount), 0.0) FROM investment_returns
          WHERE return_date >= ? AND return_date <= ?",
     )
     .bind(&from_date)
@@ -225,7 +234,7 @@ pub async fn get_pl_statement(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (misc_income,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(amount), 0) FROM cashbook
+        "SELECT COALESCE(SUM(amount), 0.0) FROM cashbook
          WHERE type = 'income' AND category = 'misc_income'
            AND entry_date >= ? AND entry_date <= ?",
     )
@@ -246,7 +255,7 @@ pub async fn get_pl_statement(
 
     // ── Expenses by category + external loan interest ──────────────
     let cat_rows: Vec<(String, f64)> = sqlx::query_as(
-        "SELECT ec.name, COALESCE(SUM(e.amount), 0) AS total
+        "SELECT ec.name, COALESCE(SUM(e.amount), 0.0) AS total
          FROM expense_categories ec
          LEFT JOIN expenses e
                 ON e.category_id = ec.id
@@ -263,7 +272,7 @@ pub async fn get_pl_statement(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (external_interest,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(interest_paid), 0) FROM external_loan_repayments
+        "SELECT COALESCE(SUM(interest_paid), 0.0) FROM external_loan_repayments
          WHERE repay_date >= ? AND repay_date <= ?",
     )
     .bind(&from_date)
@@ -319,7 +328,7 @@ pub async fn get_balance_sheet(
     let mut assets: Vec<PLLine> = Vec::new();
     for acc in &accounts {
         let (income,): (f64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(amount), 0) FROM cashbook
+            "SELECT COALESCE(SUM(amount), 0.0) FROM cashbook
              WHERE account_id = ? AND type = 'income' AND entry_date <= ?",
         )
         .bind(acc.id)
@@ -329,7 +338,7 @@ pub async fn get_balance_sheet(
         .map_err(|e| format!("db error: {e}"))?;
 
         let (expense,): (f64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(amount), 0) FROM cashbook
+            "SELECT COALESCE(SUM(amount), 0.0) FROM cashbook
              WHERE account_id = ? AND type = 'expense' AND entry_date <= ?",
         )
         .bind(acc.id)
@@ -349,7 +358,7 @@ pub async fn get_balance_sheet(
 
     // ── Loans outstanding (active, disbursed on or before as_of_date) ──
     let (loans_outstanding,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(l.amount - COALESCE(rp.paid, 0)), 0)
+        "SELECT COALESCE(SUM(l.amount - COALESCE(rp.paid, 0.0)), 0.0)
          FROM loans l
          LEFT JOIN (
             SELECT loan_id, SUM(principal_paid) AS paid
@@ -371,7 +380,7 @@ pub async fn get_balance_sheet(
     });
 
     let (investments_active,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(invested_amount), 0) FROM investments
+        "SELECT COALESCE(SUM(invested_amount), 0.0) FROM investments
          WHERE status = 'active' AND start_date <= ?",
     )
     .bind(&as_of_date)
@@ -387,7 +396,7 @@ pub async fn get_balance_sheet(
 
     // ── Liabilities: external loans outstanding ─────────────────────
     let (external_outstanding,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(el.amount - COALESCE(rp.paid, 0)), 0)
+        "SELECT COALESCE(SUM(el.amount - COALESCE(rp.paid, 0.0)), 0.0)
          FROM external_loans el
          LEFT JOIN (
             SELECT loan_id, SUM(principal_paid) AS paid
@@ -505,7 +514,7 @@ pub async fn get_maturity_report(
         }
 
         let (total_saved,): (f64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE member_id = ?",
+            "SELECT COALESCE(SUM(amount), 0.0) FROM transactions WHERE member_id = ?",
         )
         .bind(m.id)
         .fetch_one(&*pool)

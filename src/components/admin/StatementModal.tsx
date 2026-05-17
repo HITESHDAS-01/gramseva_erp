@@ -1,4 +1,7 @@
+import { useQuery } from '@tanstack/react-query';
+
 import type { Member, MemberStatement } from '../../lib/tauriClient';
+import { getSettings } from '../../lib/tauriClient';
 import { Button } from '../ui/basic';
 import { branding } from '../../config/branding';
 import { formatCurrency, safeFormatDate } from '../../lib/utils';
@@ -19,6 +22,11 @@ interface Props {
  */
 export function StatementModal({ member, statement, onClose }: Props) {
   const { transactions, loans, total_saved, total_penalty } = statement;
+  const { data: settings } = useQuery({ queryKey: ['settings'], queryFn: getSettings });
+  const orgName = settings?.org_name?.trim() || branding.orgName;
+  const orgAddress = settings?.org_address?.trim();
+  const orgPhone = settings?.org_phone?.trim();
+  const orgRegNo = settings?.org_reg_no?.trim();
 
   const handlePrint = () => window.print();
 
@@ -50,9 +58,13 @@ export function StatementModal({ member, statement, onClose }: Props) {
         <div id="printable-statement" className="p-6 text-sm text-gray-800">
           {/* Header */}
           <div className="text-center border-b border-gray-300 pb-4 mb-4">
-            <h1 className="text-2xl font-bold text-[#0b3b2f]">{branding.orgName}</h1>
-            {branding.orgNameNative && (
-              <p className="text-sm text-gray-600">{branding.orgNameNative}</p>
+            <h1 className="text-2xl font-bold text-[#0b3b2f]">{orgName}</h1>
+            {(orgRegNo || orgAddress || orgPhone) && (
+              <p className="text-xs text-gray-500 mt-1">
+                {[orgRegNo && `Reg ${orgRegNo}`, orgAddress, orgPhone]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
             )}
             <p className="mt-2 text-xs uppercase tracking-wider text-gray-500">
               Member passbook
@@ -160,7 +172,7 @@ export function StatementModal({ member, statement, onClose }: Props) {
           {/* Footer */}
           <div className="mt-6 pt-3 border-t border-gray-300 flex justify-between text-xs text-gray-500">
             <span>Generated {safeFormatDate(new Date(), 'dd MMM yyyy HH:mm')}</span>
-            <span>{branding.orgName}</span>
+            <span>{orgName}</span>
           </div>
         </div>
       </div>

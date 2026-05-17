@@ -3,8 +3,12 @@ import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 
 import { Button, Input, Label } from '../components/ui/basic';
-import { branding } from '../config/branding';
-import { createUser, updateSetting } from '../lib/tauriClient';
+import {
+  createProfile,
+  createUser,
+  listProfiles,
+  updateSetting,
+} from '../lib/tauriClient';
 import { cn } from '../lib/utils';
 
 // ── Step config ──────────────────────────────────────────────────
@@ -57,7 +61,7 @@ export default function Setup() {
   const [error, setError] = useState<string | null>(null);
 
   const [org, setOrg] = useState<OrgDetails>({
-    org_name: branding.orgName,
+    org_name: '',
     org_reg_no: '',
     org_address: '',
     org_phone: '',
@@ -132,10 +136,28 @@ export default function Setup() {
       // 3. Flip the gate.
       await updateSetting('setup_complete', 'true');
 
-      // 4. Invalidate the SetupGate query so the next render re-checks the DB
-      //    instead of relying on its initial-mount value (the bug that bounced
-      //    users back to Step 1 after a successful submit).
+      // 4. Register this org in the profile registry. For first-run there are
+      //    no profiles yet — createProfile will reuse the current default.db.
+      //    If a profile already exists (e.g. the user is re-running setup on a
+      //    fresh per-profile db after clicking "Create new org" on Login),
+      //    skip — the profile is already registered.
+      const existing = await listProfiles();
+      const alreadyRegistered = existing.some((p) => p.is_active);
+      if (!alreadyRegistered) {
+        try {
+          await createProfile(org.org_name.trim());
+        } catch (e) {
+          // Non-fatal: the user can still log in. We just won't have a registry
+          // entry, which means the picker UI in Login will show "no profiles"
+          // and redirect them back here. Show the error.
+          throw e;
+        }
+      }
+
+      // 5. Invalidate the SetupGate + profile queries so the next render
+      //    re-checks fresh state instead of using initial-mount values.
       await qc.invalidateQueries({ queryKey: ['setup-complete'] });
+      await qc.invalidateQueries({ queryKey: ['profiles'] });
 
       navigate('/login', { replace: true });
     } catch (e: unknown) {

@@ -462,7 +462,7 @@ pub async fn record_customer_repayment(
 
     // Close the loan if cumulative principal_paid covers the original principal.
     let (total_principal_paid,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(principal_paid), 0) FROM customer_repayments WHERE loan_id = ?",
+        "SELECT COALESCE(SUM(principal_paid), 0.0) FROM customer_repayments WHERE loan_id = ?",
     )
     .bind(data.loan_id)
     .fetch_one(&mut *tx)
@@ -521,7 +521,7 @@ pub async fn get_overdue_loans(
                 MIN(s.due_date)     AS earliest_overdue,
                 CAST(julianday(?) - julianday(MIN(s.due_date)) AS INTEGER) AS days_overdue,
                 COUNT(s.id)         AS installments_overdue,
-                COALESCE(SUM(s.total_due), 0) AS amount_overdue
+                COALESCE(SUM(s.total_due), 0.0) AS amount_overdue
          FROM customer_loans cl
          JOIN customers c ON c.id = cl.customer_id
          JOIN customer_loan_schedule s ON s.loan_id = cl.id
@@ -553,7 +553,7 @@ pub async fn calculate_outstanding(
     .map_err(|e| format!("loan not found: {e}"))?;
 
     let (principal_paid,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(principal_paid), 0) FROM customer_repayments
+        "SELECT COALESCE(SUM(principal_paid), 0.0) FROM customer_repayments
          WHERE loan_id = ? AND repay_date <= ?",
     )
     .bind(loan_id)
@@ -563,7 +563,7 @@ pub async fn calculate_outstanding(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (interest_unpaid,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(interest), 0) FROM customer_loan_schedule
+        "SELECT COALESCE(SUM(interest), 0.0) FROM customer_loan_schedule
          WHERE loan_id = ? AND is_paid = 0 AND due_date <= ?",
     )
     .bind(loan_id)

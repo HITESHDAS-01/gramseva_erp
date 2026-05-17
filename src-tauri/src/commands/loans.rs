@@ -470,7 +470,7 @@ pub async fn record_repayment(
 
     // Close the loan if cumulative principal_paid now covers the full original amount.
     let (total_principal_paid,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(principal_paid), 0) FROM loan_repayments WHERE loan_id = ?",
+        "SELECT COALESCE(SUM(principal_paid), 0.0) FROM loan_repayments WHERE loan_id = ?",
     )
     .bind(data.loan_id)
     .fetch_one(&mut *tx)
@@ -529,7 +529,7 @@ pub async fn check_loan_eligibility(
     amount: f64,
 ) -> Result<EligibilityResult, String> {
     let (total_savings,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE member_id = ?",
+        "SELECT COALESCE(SUM(amount), 0.0) FROM transactions WHERE member_id = ?",
     )
     .bind(member_id)
     .fetch_one(&*pool)

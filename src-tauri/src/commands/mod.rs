@@ -10,6 +10,7 @@ pub mod financer;
 pub mod investments;
 pub mod loans;
 pub mod members;
+pub mod profiles;
 pub mod reports;
 pub mod settings;
 pub mod transactions;

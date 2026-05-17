@@ -1070,3 +1070,30 @@ export const submitSheet = (sheetId: number) =>
 
 export const getDailySummary = (date: string) =>
   invoke<DailySummary>('get_daily_summary', { date });
+
+// ── Profiles / Multi-org ─────────────────────────────────────────
+
+export interface Profile {
+  id: string;
+  name: string;
+  db_filename: string;
+  created_at: string;
+  last_used: string;
+  is_active: boolean;
+}
+
+export const listProfiles = () => invoke<Profile[]>('list_profiles');
+
+export const createProfile = (orgName: string) =>
+  invoke<Profile>('create_profile', { orgName });
+
+export const deleteProfile = (profileId: string) =>
+  invoke<boolean>('delete_profile', { profileId });
+
+/**
+ * Mark a profile as active and restart the app process. The returned promise
+ * will reject when the backend process disappears — callers should catch and
+ * ignore that error (the restart is the success signal).
+ */
+export const switchProfile = (profileId: string) =>
+  invoke<boolean>('switch_profile', { profileId });

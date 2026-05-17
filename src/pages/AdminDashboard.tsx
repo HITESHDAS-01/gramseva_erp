@@ -188,7 +188,28 @@ export function AdminDashboard() {
           )}
         </nav>
 
-        <div className="p-3 shrink-0 border-t border-white/10">
+        <div className="p-3 shrink-0 border-t border-white/10 space-y-1">
+          <button
+            onClick={() => {
+              // Logout clears the session and routes to /login, where the
+              // profile picker is shown. Choosing a different profile there
+              // triggers an app restart with that profile's db.
+              logout();
+            }}
+            title={!sidebarOpen ? 'Switch organisation' : undefined}
+            className={`flex items-center px-4 py-3 w-full rounded-full text-gray-300 hover:bg-white/10 hover:text-white transition-all ${
+              !sidebarOpen ? 'justify-center lg:justify-start' : ''
+            }`}
+          >
+            <i className="fas fa-exchange-alt text-lg w-6 text-center shrink-0" aria-hidden />
+            <span
+              className={`ml-3 font-medium whitespace-nowrap transition-opacity ${
+                sidebarOpen ? 'opacity-100' : 'opacity-0 lg:hidden'
+              }`}
+            >
+              Switch organisation
+            </span>
+          </button>
           <button
             onClick={logout}
             title={!sidebarOpen ? 'Logout' : undefined}

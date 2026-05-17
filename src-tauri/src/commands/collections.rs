@@ -279,7 +279,7 @@ pub async fn mark_collected(
     // Bump the sheet's total_collected.
     sqlx::query(
         "UPDATE collection_sheets SET total_collected = (
-            SELECT COALESCE(SUM(amount_paid), 0)
+            SELECT COALESCE(SUM(amount_paid), 0.0)
             FROM collection_sheet_entries
             WHERE sheet_id = collection_sheets.id
          )
@@ -335,7 +335,7 @@ pub async fn get_daily_summary(
             .map_err(|e| format!("db error: {e}"))?;
 
     let (total_due, total_collected): (f64, f64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(total_due), 0), COALESCE(SUM(total_collected), 0)
+        "SELECT COALESCE(SUM(total_due), 0.0), COALESCE(SUM(total_collected), 0.0)
          FROM collection_sheets WHERE sheet_date = ?",
     )
     .bind(&date)
@@ -344,7 +344,7 @@ pub async fn get_daily_summary(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (entries_count, collected_count): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(is_collected), 0)
+        "SELECT COUNT(*), COALESCE(SUM(is_collected), 0.0)
          FROM collection_sheet_entries e
          JOIN collection_sheets s ON s.id = e.sheet_id
          WHERE s.sheet_date = ?",

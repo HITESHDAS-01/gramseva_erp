@@ -115,6 +115,11 @@ pub fn run() {
             commands::collections::mark_collected,
             commands::collections::submit_sheet,
             commands::collections::get_daily_summary,
+            // ── Profiles / Multi-org (4) ────────────────────────────
+            commands::profiles::list_profiles,
+            commands::profiles::create_profile,
+            commands::profiles::delete_profile,
+            commands::profiles::switch_profile,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

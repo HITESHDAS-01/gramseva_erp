@@ -148,7 +148,7 @@ pub async fn get_account_balance(
         .ok_or_else(|| "account not found".to_string())?;
 
     let (income,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(amount), 0) FROM cashbook
+        "SELECT COALESCE(SUM(amount), 0.0) FROM cashbook
          WHERE account_id = ? AND type = 'income'",
     )
     .bind(account_id)
@@ -157,7 +157,7 @@ pub async fn get_account_balance(
     .map_err(|e| format!("db error: {e}"))?;
 
     let (expense,): (f64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(amount), 0) FROM cashbook
+        "SELECT COALESCE(SUM(amount), 0.0) FROM cashbook
          WHERE account_id = ? AND type = 'expense'",
     )
     .bind(account_id)
