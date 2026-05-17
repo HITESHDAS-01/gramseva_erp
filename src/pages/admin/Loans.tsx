@@ -1,440 +1,577 @@
-import React, { useState, useEffect } from 'react';
-import { supabase } from '../../lib/supabase';
+import { useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+
+import {
+  approveLoan,
+  checkLoanEligibility,
+  createLoan,
+  disburseLoan,
+  getLoan,
+  getLoans,
+  getMembers,
+  recordRepayment,
+  type CreateLoanInput,
+  type Loan,
+  type RepaymentInput,
+} from '../../lib/tauriClient';
 import { Button, Input, Label } from '../../components/ui/basic';
-import { formatCurrency, safeFormatDate } from '../../lib/utils';
-import { format } from 'date-fns';
 import { useAuth } from '../../lib/AuthContext';
+import { Modal } from './Members';
+import { formatCurrency, safeFormatDate } from '../../lib/utils';
+
+const STATUS_COLORS: Record<string, string> = {
+  pending: 'bg-gray-100 text-gray-700',
+  approved: 'bg-blue-100 text-blue-700',
+  active: 'bg-green-100 text-green-700',
+  closed: 'bg-gray-100 text-gray-500',
+  defaulted: 'bg-red-100 text-red-700',
+};
 
 export function Loans() {
   const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState<'disburse' | 'repay'>('disburse');
-  const [members, setMembers] = useState<any[]>([]);
-  const [activeLoans, setActiveLoans] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  
-  // Disburse Form State
-  const [selectedMemberId, setSelectedMemberId] = useState('');
-  const [disburseAmount, setDisburseAmount] = useState('');
-  const [interestRate, setInterestRate] = useState('2');
-  const [disburseDate, setDisburseDate] = useState(format(new Date(), 'yyyy-MM-dd'));
-  const [eligibility, setEligibility] = useState(0);
-  
-  // Repay Form State
-  const [selectedLoanId, setSelectedLoanId] = useState('');
-  const [repayPrincipal, setRepayPrincipal] = useState('');
-  const [repayInterest, setRepayInterest] = useState('');
-  const [repayDate, setRepayDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const qc = useQueryClient();
 
-  const [formLoading, setFormLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [successMsg, setSuccessMsg] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [showCreate, setShowCreate] = useState(false);
+  const [openLoanId, setOpenLoanId] = useState<number | null>(null);
+  const [repayLoan, setRepayLoan] = useState<Loan | null>(null);
 
-  useEffect(() => {
-    fetchData();
-  }, []);
+  const loans = useQuery({
+    queryKey: ['loans', statusFilter],
+    queryFn: () => getLoans(statusFilter || undefined),
+  });
 
-  const fetchData = async () => {
-    setLoading(true);
-    try {
-      // Need active loans first so we can subtract their balances from
-      // each member's eligibility (an existing loan reduces collateral).
-      const { data: loansData } = await supabase
-        .from('loans')
-        .select(`
-          *,
-          members(member_code, profiles(full_name, photo_url))
-        `)
-        .eq('status', 'active');
-      const loans = loansData ?? [];
-      if (loansData) setActiveLoans(loansData);
+  const approveMut = useMutation({
+    mutationFn: (id: number) => approveLoan(id, user?.id ?? 0),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['loans'] }),
+  });
 
-      // Map: member_id → sum of their active loan principals.
-      const outstandingByMember = new Map<string, number>();
-      for (const l of loans) {
-        const prev = outstandingByMember.get(l.member_id) ?? 0;
-        outstandingByMember.set(l.member_id, prev + Number(l.remaining_principal || 0));
-      }
-
-      const { data: membersData } = await supabase
-        .from('members')
-        .select(`
-          id, member_code, category, initial_investment, loan_interest_rate,
-          profiles(full_name),
-          savings_installments(amount)
-        `)
-        .eq('status', 'active');
-
-      if (membersData) {
-        const processedMembers = membersData.map((m) => {
-          const totalInstallments = m.savings_installments?.reduce((sum: number, tx: any) => sum + Number(tx.amount), 0) || 0;
-          let totalSavingsForEligibility = 0;
-          if (m.category === 'A') totalSavingsForEligibility = Number(m.initial_investment) + totalInstallments;
-          else if (m.category === 'B') totalSavingsForEligibility = Number(m.initial_investment);
-          else if (m.category === 'C') totalSavingsForEligibility = totalInstallments;
-
-          // Net collateral = savings − outstanding loan principal.
-          // 80% of *net* collateral is the new eligibility ceiling.
-          const outstanding = outstandingByMember.get(m.id) ?? 0;
-          const netSavings = Math.max(0, totalSavingsForEligibility - outstanding);
-
-          return {
-            ...m,
-            totalSavings: totalSavingsForEligibility,
-            outstandingLoan: outstanding,
-            maxLoan: netSavings * 0.8,
-          };
-        });
-        setMembers(processedMembers);
-      }
-    } catch (err) {
-      console.error('Error fetching data:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleMemberSelect = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const id = e.target.value;
-    setSelectedMemberId(id);
-    const member = members.find(m => m.id === id);
-    if (member) {
-      setEligibility(member.maxLoan);
-      setInterestRate(member.loan_interest_rate?.toString() || '2');
-    } else {
-      setEligibility(0);
-      setInterestRate('2');
-    }
-  };
-
-  // Auto-fill outstanding info when loan selected
-  useEffect(() => {
-    if (selectedLoanId) {
-      const loan = activeLoans.find(l => l.id === selectedLoanId);
-      if (loan) {
-        // Simple calculation: 1 month interest
-        const interestDue = (Number(loan.remaining_principal) * Number(loan.interest_rate)) / 100;
-        setRepayInterest(interestDue.toString());
-        // We don't auto-fill principal to avoid accidental full repayment, but we can show it in UI
-      }
-    } else {
-      setRepayInterest('');
-      setRepayPrincipal('');
-    }
-  }, [selectedLoanId, activeLoans]);
-
-  const handleDisburse = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormLoading(true); setError(''); setSuccessMsg('');
-
-    try {
-      const member = members.find(m => m.id === selectedMemberId);
-      if (!member) throw new Error('Select a member');
-      if (Number(disburseAmount) <= 0) throw new Error('Loan amount must be greater than 0');
-      if (Number(disburseAmount) > eligibility) throw new Error(`Amount exceeds 80% eligibility limit (max ${formatCurrency(eligibility)} after subtracting any existing loan)`);
-
-      const insertData: any = {
-        member_id: selectedMemberId,
-        principal_amount: Number(disburseAmount),
-        interest_rate: Number(interestRate),
-        disbursed_date: disburseDate,
-        remaining_principal: Number(disburseAmount),
-      };
-
-      if (user?.id && user.id.length > 20) {
-        insertData.approved_by = user.id;
-      }
-
-      const { error: insertError } = await supabase
-        .from('loans')
-        .insert(insertData);
-
-      if (insertError) throw insertError;
-
-      setSuccessMsg('Loan disbursed successfully!');
-      fetchData();
-      setSelectedMemberId(''); setDisburseAmount('');
-    } catch (err: any) {
-      setError(err.message || 'Failed to disburse loan');
-    } finally {
-      setFormLoading(false);
-    }
-  };
-
-  const handleRepay = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormLoading(true); setError(''); setSuccessMsg('');
-
-    try {
-      const loan = activeLoans.find(l => l.id === selectedLoanId);
-      if (!loan) throw new Error('Select a loan');
-
-      const principalPortion = Number(repayPrincipal);
-      const interestPortion = Number(repayInterest);
-      const amountPaid = principalPortion + interestPortion;
-      const outstanding = Number(loan.remaining_principal);
-
-      if (amountPaid <= 0) throw new Error('Total payment must be greater than 0');
-      if (principalPortion < 0 || interestPortion < 0) throw new Error('Amounts cannot be negative');
-      if (principalPortion > outstanding) {
-        throw new Error(`Principal repayment (${formatCurrency(principalPortion)}) cannot exceed outstanding balance (${formatCurrency(outstanding)}).`);
-      }
-
-      const newRemaining = outstanding - principalPortion;
-      const newStatus = newRemaining <= 0 ? 'closed' : 'active';
-      // Receipt suffix adds a random 4-char block so two admins clicking in
-      // the same second don't get UNIQUE-constraint collisions.
-      const suffix = Math.random().toString(36).slice(2, 6).toUpperCase();
-      const receiptNumber = `LREP-${format(new Date(), 'yyyyMMddHHmmss')}-${suffix}`;
-
-      // 1. Insert Repayment
-      const repInsertData: any = {
-        loan_id: selectedLoanId,
-        amount_paid: amountPaid,
-        principal_portion: principalPortion,
-        interest_portion: interestPortion,
-        payment_date: repayDate,
-        receipt_number: receiptNumber,
-      };
-
-      if (user?.id && user.id.length > 20) {
-        repInsertData.created_by = user.id;
-      }
-
-      const { error: repError } = await supabase
-        .from('loan_repayments')
-        .insert(repInsertData);
-      if (repError) throw repError;
-
-      // 2. Update Loan
-      const { error: updateError } = await supabase
-        .from('loans')
-        .update({ 
-          remaining_principal: Math.max(0, newRemaining),
-          status: newStatus
-        })
-        .eq('id', selectedLoanId);
-      if (updateError) throw updateError;
-
-      setSuccessMsg(`Repayment successful! Principal reduced by ${formatCurrency(principalPortion)}`);
-      fetchData();
-      setSelectedLoanId(''); setRepayPrincipal(''); setRepayInterest('');
-    } catch (err: any) {
-      setError(err.message || 'Failed to process repayment');
-    } finally {
-      setFormLoading(false);
-    }
-  };
+  const disburseMut = useMutation({
+    mutationFn: (id: number) =>
+      disburseLoan(id, new Date().toISOString().slice(0, 10), undefined, user?.id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['loans'] });
+      qc.invalidateQueries({ queryKey: ['dashboard-kpis'] });
+    },
+  });
 
   return (
-    <div className="p-6 space-y-6">
-      <h2 className="text-2xl font-bold text-gray-800">Loan Management</h2>
+    <div className="space-y-5">
+      <header className="flex items-end justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-[#0b3b2f]">Loans</h1>
+          <p className="text-sm text-gray-500 mt-1">
+            {loans.data?.length ?? 0} loan{(loans.data?.length ?? 0) === 1 ? '' : 's'}
+          </p>
+        </div>
+        <div className="flex gap-2 items-end">
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="h-10 rounded-md border border-input bg-background px-3 text-sm"
+          >
+            <option value="">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="approved">Approved</option>
+            <option value="active">Active</option>
+            <option value="closed">Closed</option>
+            <option value="defaulted">Defaulted</option>
+          </select>
+          <Button onClick={() => setShowCreate(true)}>
+            <i className="fas fa-plus mr-2" aria-hidden /> New loan
+          </Button>
+        </div>
+      </header>
 
-      <div className="flex border-b border-gray-200">
-        <button
-          className={`px-6 py-3 font-medium text-sm ${activeTab === 'disburse' ? 'border-b-2 border-[#1e5a48] text-[#1e5a48]' : 'text-gray-500 hover:text-gray-700'}`}
-          onClick={() => { setActiveTab('disburse'); setError(''); setSuccessMsg(''); }}
-        >
-          Disburse New Loan
-        </button>
-        <button
-          className={`px-6 py-3 font-medium text-sm ${activeTab === 'repay' ? 'border-b-2 border-[#1e5a48] text-[#1e5a48]' : 'text-gray-500 hover:text-gray-700'}`}
-          onClick={() => { setActiveTab('repay'); setError(''); setSuccessMsg(''); }}
-        >
-          Record Repayment
-        </button>
-      </div>
-
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 max-w-2xl">
-        {error && <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm border border-red-100">{error}</div>}
-        {successMsg && <div className="mb-4 p-3 bg-green-50 text-green-700 rounded-lg text-sm border border-green-100">{successMsg}</div>}
-
-        {activeTab === 'disburse' ? (
-          <form onSubmit={handleDisburse} className="space-y-4">
-            <div className="space-y-2">
-              <Label>Select Member</Label>
-              <select 
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                value={selectedMemberId} 
-                onChange={handleMemberSelect}
-                required
-              >
-                <option value="">-- Select Member --</option>
-                {members.map(m => (
-                  <option key={m.id} value={m.id}>
-                    {m.member_code} - {m.profiles?.full_name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {selectedMemberId && (() => {
-              const sel = members.find((m) => m.id === selectedMemberId);
-              const totalSav = sel?.totalSavings ?? 0;
-              const outstanding = sel?.outstandingLoan ?? 0;
-              return (
-                <div className="bg-blue-50 p-4 rounded-lg border border-blue-100 space-y-1">
-                  <div className="flex justify-between items-center text-sm">
-                    <span className="text-blue-800">Total savings (collateral):</span>
-                    <span className="text-blue-900 font-medium">{formatCurrency(totalSav)}</span>
-                  </div>
-                  {outstanding > 0 && (
-                    <div className="flex justify-between items-center text-sm">
-                      <span className="text-blue-800">Less: existing loan balance:</span>
-                      <span className="text-red-700 font-medium">− {formatCurrency(outstanding)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between items-center pt-2 border-t border-blue-200">
-                    <span className="text-sm text-blue-800 font-medium">Max new loan (80% of net):</span>
-                    <span className="text-lg font-bold text-blue-900">{formatCurrency(eligibility)}</span>
-                  </div>
-                </div>
-              );
-            })()}
-
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label>Disbursement Date</Label>
-                <Input type="date" value={disburseDate} onChange={(e) => setDisburseDate(e.target.value)} required />
-              </div>
-              <div className="space-y-2">
-                <Label>Interest Rate (% per month)</Label>
-                <Input type="number" step="0.1" value={interestRate} onChange={(e) => setInterestRate(e.target.value)} required min="0" />
-                <p className="text-xs text-gray-500">All loan interest is charged monthly on the outstanding principal.</p>
-              </div>
-            </div>
-            
-            <div className="space-y-2">
-              <Label>Loan Amount (₹)</Label>
-              <Input type="number" value={disburseAmount} onChange={(e) => setDisburseAmount(e.target.value)} required min="1" max={eligibility || undefined} />
-            </div>
-
-            <Button type="submit" className="w-full" disabled={formLoading || !selectedMemberId}>
-              {formLoading ? 'Processing...' : 'Disburse Loan'}
-            </Button>
-          </form>
+      <div className="bg-white rounded-2xl border border-gray-100 shadow p-4">
+        {loans.isLoading ? (
+          <div className="py-12 text-center text-gray-400">
+            <i className="fas fa-spinner fa-spin text-2xl" aria-hidden />
+          </div>
+        ) : loans.isError ? (
+          <p className="text-sm text-red-600">Failed to load loans.</p>
+        ) : (loans.data ?? []).length === 0 ? (
+          <p className="py-8 text-center text-gray-500">No loans found.</p>
         ) : (
-          <form onSubmit={handleRepay} className="space-y-4">
-            <div className="space-y-2">
-              <Label>Select Active Loan</Label>
-              <select 
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                value={selectedLoanId} 
-                onChange={(e) => setSelectedLoanId(e.target.value)}
-                required
-              >
-                <option value="">-- Select Loan --</option>
-                {activeLoans.map(l => (
-                  <option key={l.id} value={l.id}>
-                    {l.members?.member_code} - {l.members?.profiles?.full_name} (Bal: {formatCurrency(l.remaining_principal)})
-                  </option>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs uppercase tracking-wider text-gray-500 border-b border-gray-200">
+                  <th className="py-2 px-3">Loan no</th>
+                  <th className="py-2 px-3">Member</th>
+                  <th className="py-2 px-3 text-right">Amount</th>
+                  <th className="py-2 px-3 text-right">Rate</th>
+                  <th className="py-2 px-3">Tenure</th>
+                  <th className="py-2 px-3">Disbursed</th>
+                  <th className="py-2 px-3">Status</th>
+                  <th className="py-2 px-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(loans.data ?? []).map((l) => (
+                  <tr key={l.id} className="border-b border-gray-100">
+                    <td className="py-2 px-3 font-mono text-xs">{l.loan_no}</td>
+                    <td className="py-2 px-3">#{l.member_id}</td>
+                    <td className="py-2 px-3 text-right tabular-nums">
+                      {formatCurrency(l.amount)}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums">
+                      {l.interest_rate.toFixed(2)}%
+                    </td>
+                    <td className="py-2 px-3">{l.tenure_months}mo</td>
+                    <td className="py-2 px-3">{safeFormatDate(l.disburse_date)}</td>
+                    <td className="py-2 px-3">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-xs font-medium ${
+                          STATUS_COLORS[l.status] ?? 'bg-gray-100 text-gray-700'
+                        }`}
+                      >
+                        {l.status}
+                      </span>
+                    </td>
+                    <td className="py-2 px-3 text-right whitespace-nowrap">
+                      {l.status === 'pending' && (
+                        <button
+                          onClick={() => approveMut.mutate(l.id)}
+                          className="text-blue-700 hover:underline mr-3"
+                        >
+                          Approve
+                        </button>
+                      )}
+                      {(l.status === 'approved' || l.status === 'pending') && (
+                        <button
+                          onClick={() => disburseMut.mutate(l.id)}
+                          className="text-green-700 hover:underline mr-3"
+                        >
+                          Disburse
+                        </button>
+                      )}
+                      {l.status === 'active' && (
+                        <button
+                          onClick={() => setRepayLoan(l)}
+                          className="text-[#1e5a48] hover:underline mr-3"
+                        >
+                          Repay
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setOpenLoanId(l.id)}
+                        className="text-gray-600 hover:underline"
+                      >
+                        Details
+                      </button>
+                    </td>
+                  </tr>
                 ))}
-              </select>
-            </div>
-
-            {selectedLoanId && (
-              <div className="bg-blue-50 p-4 rounded-lg border border-blue-100 flex flex-col gap-2">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm text-blue-800 font-medium">Outstanding Principal:</span>
-                  <span className="text-lg font-bold text-blue-900">
-                    {formatCurrency(activeLoans.find(l => l.id === selectedLoanId)?.remaining_principal || 0)}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center">
-                  <span className="text-sm text-blue-800 font-medium">Estimated Interest (1 mo):</span>
-                  <span className="text-lg font-bold text-blue-900">
-                    {formatCurrency((Number(activeLoans.find(l => l.id === selectedLoanId)?.remaining_principal || 0) * Number(activeLoans.find(l => l.id === selectedLoanId)?.interest_rate || 0)) / 100)}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-4">
-              <div className="space-y-2">
-                <Label>Payment Date</Label>
-                <Input type="date" value={repayDate} onChange={(e) => setRepayDate(e.target.value)} required />
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <Label>Principal Amount (₹)</Label>
-                  <Input type="number" value={repayPrincipal} onChange={(e) => setRepayPrincipal(e.target.value)} required min="0" />
-                </div>
-                <div className="space-y-2">
-                  <Label>Interest Amount (₹)</Label>
-                  <Input type="number" value={repayInterest} onChange={(e) => setRepayInterest(e.target.value)} required min="0" />
-                </div>
-              </div>
-            </div>
-
-            <Button type="submit" className="w-full" disabled={formLoading || !selectedLoanId}>
-              {formLoading ? 'Processing...' : 'Record Repayment'}
-            </Button>
-          </form>
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 
-      {/* Active Loans Summary Table */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden mt-8">
-        <div className="p-6 border-b border-gray-100">
-          <h3 className="text-lg font-bold text-gray-800">Active Loans Summary</h3>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-gray-50 text-gray-600">
-              <tr>
-                <th className="p-4 font-medium">Member</th>
-                <th className="p-4 font-medium">Disbursed Date</th>
-                <th className="p-4 font-medium text-right">Original Amount</th>
-                <th className="p-4 font-medium text-right">Interest Rate</th>
-                <th className="p-4 font-medium text-right">Outstanding Principal</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-50">
-              {loading ? (
-                <tr><td colSpan={5} className="p-8 text-center text-gray-500">Loading...</td></tr>
-              ) : activeLoans.length === 0 ? (
-                <tr><td colSpan={5} className="p-8 text-center text-gray-500">No active loans found.</td></tr>
-              ) : (
-                activeLoans.map((loan) => (
-                  <tr key={loan.id} className="hover:bg-gray-50 transition-colors">
-                    <td className="p-4">
-                      <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-full bg-[#1e5a48]/10 flex items-center justify-center text-[#1e5a48] overflow-hidden border border-[#1e5a48]/10 shrink-0">
-                          {(() => {
-                            const profile = Array.isArray(loan.members?.profiles) ? loan.members?.profiles[0] : loan.members?.profiles;
-                            const photoUrl = profile?.photo_url;
-                            if (photoUrl) {
-                              return (
-                                <img 
-                                  src={photoUrl} 
-                                  alt={profile?.full_name || 'Member'} 
-                                  className="w-full h-full object-cover"
-                                  referrerPolicy="no-referrer"
-                                  loading="lazy"
-                                />
-                              );
-                            }
-                            return <i className="fas fa-user"></i>;
-                          })()}
-                        </div>
-                        <div>
-                          <p className="font-bold text-gray-800">
-                            {Array.isArray(loan.members?.profiles) ? loan.members?.profiles[0]?.full_name : loan.members?.profiles?.full_name}
-                          </p>
-                          <p className="text-xs font-mono text-[#1e5a48]">{loan.members?.member_code}</p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="p-4 text-gray-600">{safeFormatDate(loan.disbursed_date)}</td>
-                    <td className="p-4 text-right font-medium">{formatCurrency(loan.principal_amount)}</td>
-                    <td className="p-4 text-right text-gray-600">{loan.interest_rate}% / mo</td>
-                    <td className="p-4 text-right font-bold text-blue-600">{formatCurrency(loan.remaining_principal)}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      {showCreate && (
+        <CreateLoanModal
+          onClose={() => setShowCreate(false)}
+          performedBy={user?.id}
+        />
+      )}
+      {openLoanId !== null && (
+        <LoanDetailModal id={openLoanId} onClose={() => setOpenLoanId(null)} />
+      )}
+      {repayLoan && (
+        <RepayModal
+          loan={repayLoan}
+          onClose={() => setRepayLoan(null)}
+          performedBy={user?.id}
+        />
+      )}
     </div>
   );
 }
+
+function CreateLoanModal({
+  onClose,
+  performedBy,
+}: {
+  onClose: () => void;
+  performedBy?: number;
+}) {
+  const qc = useQueryClient();
+  const members = useQuery({ queryKey: ['members', '', ''], queryFn: () => getMembers() });
+
+  const [memberId, setMemberId] = useState<number | ''>('');
+  const [amount, setAmount] = useState('');
+  const [rate, setRate] = useState('12');
+  const [tenure, setTenure] = useState('12');
+  const [g1, setG1] = useState<number | ''>('');
+  const [g2, setG2] = useState<number | ''>('');
+  const [collateral, setCollateral] = useState('');
+  const [notes, setNotes] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [eligibility, setEligibility] = useState<string | null>(null);
+
+  const createMut = useMutation({
+    mutationFn: (data: CreateLoanInput) => createLoan(data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['loans'] });
+      onClose();
+    },
+    onError: (e: unknown) =>
+      setError(typeof e === 'string' ? e : (e as Error)?.message ?? 'Failed'),
+  });
+
+  const checkElig = async () => {
+    setEligibility(null);
+    if (!memberId || !amount) return;
+    try {
+      const r = await checkLoanEligibility(Number(memberId), parseFloat(amount));
+      setEligibility(
+        r.eligible
+          ? `Eligible — max ${formatCurrency(r.max_loan)} (savings ${formatCurrency(
+              r.total_savings,
+            )} × ${r.savings_multiplier})`
+          : r.reason ?? 'Not eligible',
+      );
+    } catch (e) {
+      setEligibility(String(e));
+    }
+  };
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (!memberId) return setError('Select a member.');
+    if (!amount || parseFloat(amount) <= 0) return setError('Amount must be positive.');
+    createMut.mutate({
+      member_id: Number(memberId),
+      amount: parseFloat(amount),
+      interest_rate: parseFloat(rate),
+      tenure_months: parseInt(tenure, 10),
+      guarantor1_id: g1 === '' ? null : Number(g1),
+      guarantor2_id: g2 === '' ? null : Number(g2),
+      collateral_desc: collateral.trim() || null,
+      notes: notes.trim() || null,
+      performed_by: performedBy,
+    });
+  };
+
+  return (
+    <Modal title="New loan" onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <div className="space-y-1.5">
+          <Label>Borrower *</Label>
+          <select
+            value={memberId}
+            onChange={(e) => setMemberId(e.target.value === '' ? '' : Number(e.target.value))}
+            className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+          >
+            <option value="">— Select —</option>
+            {(members.data ?? [])
+              .filter((m) => m.is_active === 1)
+              .map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.member_code} — {m.name}
+                </option>
+              ))}
+          </select>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="space-y-1.5">
+            <Label>Amount *</Label>
+            <Input
+              type="number"
+              min={0}
+              step={0.01}
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Rate % p.a.</Label>
+            <Input
+              type="number"
+              min={0}
+              step={0.01}
+              value={rate}
+              onChange={(e) => setRate(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Tenure (months)</Label>
+            <Input
+              type="number"
+              min={1}
+              value={tenure}
+              onChange={(e) => setTenure(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="space-y-1.5">
+            <Label>Guarantor 1 (member)</Label>
+            <select
+              value={g1}
+              onChange={(e) => setG1(e.target.value === '' ? '' : Number(e.target.value))}
+              className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+            >
+              <option value="">— None —</option>
+              {(members.data ?? []).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.member_code} — {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="space-y-1.5">
+            <Label>Guarantor 2 (member)</Label>
+            <select
+              value={g2}
+              onChange={(e) => setG2(e.target.value === '' ? '' : Number(e.target.value))}
+              className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+            >
+              <option value="">— None —</option>
+              {(members.data ?? []).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.member_code} — {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label>Collateral description</Label>
+          <Input value={collateral} onChange={(e) => setCollateral(e.target.value)} />
+        </div>
+        <div className="space-y-1.5">
+          <Label>Notes</Label>
+          <Input value={notes} onChange={(e) => setNotes(e.target.value)} />
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <button type="button" onClick={checkElig} className="text-[#1e5a48] hover:underline">
+            Check eligibility
+          </button>
+          {eligibility && <span className="text-gray-600">{eligibility}</span>}
+        </div>
+
+        {error && (
+          <div className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+            {error}
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 pt-2">
+          <Button type="button" variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={createMut.isPending}>
+            {createMut.isPending ? 'Creating…' : 'Create loan'}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function LoanDetailModal({ id, onClose }: { id: number; onClose: () => void }) {
+  const detail = useQuery({ queryKey: ['loan', id], queryFn: () => getLoan(id) });
+  if (detail.isLoading || !detail.data) {
+    return (
+      <Modal title="Loan details" onClose={onClose}>
+        <div className="py-8 text-center text-gray-400">
+          <i className="fas fa-spinner fa-spin text-2xl" aria-hidden />
+        </div>
+      </Modal>
+    );
+  }
+  const d = detail.data;
+  return (
+    <Modal title={`Loan ${d.loan.loan_no}`} onClose={onClose}>
+      <div className="grid grid-cols-2 gap-2 text-sm mb-4">
+        <p>
+          <span className="text-gray-500">Amount:</span> {formatCurrency(d.loan.amount)}
+        </p>
+        <p>
+          <span className="text-gray-500">Status:</span> {d.loan.status}
+        </p>
+        <p>
+          <span className="text-gray-500">Principal paid:</span> {formatCurrency(d.principal_paid)}
+        </p>
+        <p>
+          <span className="text-gray-500">Outstanding:</span>{' '}
+          {formatCurrency(d.principal_outstanding)}
+        </p>
+      </div>
+
+      <h3 className="font-semibold text-[#0b3b2f] mt-3 mb-2">EMI schedule</h3>
+      {d.schedule.length === 0 ? (
+        <p className="text-sm text-gray-500">No schedule (loan not disbursed).</p>
+      ) : (
+        <div className="overflow-x-auto max-h-72">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-left text-gray-500 border-b">
+                <th className="py-1 px-2">#</th>
+                <th className="py-1 px-2">Due</th>
+                <th className="py-1 px-2 text-right">Principal</th>
+                <th className="py-1 px-2 text-right">Interest</th>
+                <th className="py-1 px-2 text-right">EMI</th>
+                <th className="py-1 px-2">Paid</th>
+              </tr>
+            </thead>
+            <tbody>
+              {d.schedule.map((s) => (
+                <tr key={s.id} className="border-b border-gray-100">
+                  <td className="py-1 px-2">{s.emi_no}</td>
+                  <td className="py-1 px-2">{safeFormatDate(s.due_date)}</td>
+                  <td className="py-1 px-2 text-right tabular-nums">
+                    {formatCurrency(s.principal)}
+                  </td>
+                  <td className="py-1 px-2 text-right tabular-nums">
+                    {formatCurrency(s.interest)}
+                  </td>
+                  <td className="py-1 px-2 text-right tabular-nums">
+                    {formatCurrency(s.total_emi)}
+                  </td>
+                  <td className="py-1 px-2">
+                    {s.is_paid ? <i className="fas fa-check text-green-600" aria-hidden /> : '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <h3 className="font-semibold text-[#0b3b2f] mt-4 mb-2">Repayments</h3>
+      {d.repayments.length === 0 ? (
+        <p className="text-sm text-gray-500">No repayments yet.</p>
+      ) : (
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="text-left text-gray-500 border-b">
+              <th className="py-1 px-2">Receipt</th>
+              <th className="py-1 px-2">Date</th>
+              <th className="py-1 px-2 text-right">Principal</th>
+              <th className="py-1 px-2 text-right">Interest</th>
+            </tr>
+          </thead>
+          <tbody>
+            {d.repayments.map((r) => (
+              <tr key={r.id} className="border-b border-gray-100">
+                <td className="py-1 px-2 font-mono">{r.receipt_no}</td>
+                <td className="py-1 px-2">{safeFormatDate(r.repay_date)}</td>
+                <td className="py-1 px-2 text-right tabular-nums">
+                  {formatCurrency(r.principal_paid)}
+                </td>
+                <td className="py-1 px-2 text-right tabular-nums">
+                  {formatCurrency(r.interest_paid)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Modal>
+  );
+}
+
+function RepayModal({
+  loan,
+  onClose,
+  performedBy,
+}: {
+  loan: Loan;
+  onClose: () => void;
+  performedBy?: number;
+}) {
+  const qc = useQueryClient();
+  const [repayDate, setRepayDate] = useState(new Date().toISOString().slice(0, 10));
+  const [principal, setPrincipal] = useState('');
+  const [interest, setInterest] = useState('');
+  const [notes, setNotes] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  const mut = useMutation({
+    mutationFn: (input: RepaymentInput) => recordRepayment(input),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['loans'] });
+      qc.invalidateQueries({ queryKey: ['loan', loan.id] });
+      qc.invalidateQueries({ queryKey: ['dashboard-kpis'] });
+      onClose();
+    },
+    onError: (e: unknown) =>
+      setError(typeof e === 'string' ? e : (e as Error)?.message ?? 'Failed'),
+  });
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    const p = parseFloat(principal || '0');
+    const i = parseFloat(interest || '0');
+    if (p + i <= 0) return setError('Enter principal or interest paid.');
+    mut.mutate({
+      loan_id: loan.id,
+      repay_date: repayDate,
+      principal_paid: p,
+      interest_paid: i,
+      notes: notes.trim() || null,
+      recorded_by: performedBy,
+    });
+  };
+
+  return (
+    <Modal title={`Repayment for ${loan.loan_no}`} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="space-y-1.5">
+            <Label>Date *</Label>
+            <Input type="date" value={repayDate} onChange={(e) => setRepayDate(e.target.value)} />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Principal paid</Label>
+            <Input
+              type="number"
+              min={0}
+              step={0.01}
+              value={principal}
+              onChange={(e) => setPrincipal(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Interest paid</Label>
+            <Input
+              type="number"
+              min={0}
+              step={0.01}
+              value={interest}
+              onChange={(e) => setInterest(e.target.value)}
+            />
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <Label>Notes</Label>
+          <Input value={notes} onChange={(e) => setNotes(e.target.value)} />
+        </div>
+        {error && (
+          <div className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+            {error}
+          </div>
+        )}
+        <div className="flex justify-end gap-2 pt-2">
+          <Button type="button" variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={mut.isPending}>
+            {mut.isPending ? 'Recording…' : 'Record repayment'}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export default Loans;

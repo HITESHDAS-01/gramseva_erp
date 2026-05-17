@@ -1,0 +1,90 @@
+name: Build installers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel an in-flight run for the same ref when a new commit lands — no point
+# building stale commits.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { name: windows, os: windows-latest, artifact: windows-installers }
+          - { name: macos,   os: macos-latest,   artifact: macos-installers }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Cache cargo registry + git database. These rarely change between builds
+      # so a near-100% hit rate is realistic.
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('src-tauri/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      # Cache the compiled target dir. Keyed on Cargo.toml so dep bumps invalidate
+      # cleanly. Per-OS so the Windows MSVC artifacts don't clash with macOS Mach-O.
+      - name: Cache cargo target dir
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/target
+          key: ${{ runner.os }}-cargo-target-${{ hashFiles('src-tauri/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-target-
+
+      - name: Install npm dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build Tauri app
+        run: npm run tauri build
+        env:
+          # Strip warnings about prerelease Rust if any
+          CARGO_TERM_COLOR: always
+
+      # Windows: MSI under target/release/bundle/msi, NSIS under .../nsis
+      - name: Upload Windows installers
+        if: matrix.platform.name == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform.artifact }}
+          path: |
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      # macOS: DMG under target/release/bundle/dmg
+      - name: Upload macOS installers
+        if: matrix.platform.name == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform.artifact }}
+          path: |
+            src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 30

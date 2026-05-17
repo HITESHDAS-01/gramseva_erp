@@ -1,307 +1,407 @@
-import React, { useState, useEffect } from 'react';
-import { supabase } from '../../lib/supabase';
+import { useMemo, useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+
+import {
+  getDefaulters,
+  getMembers,
+  getSettings,
+  getTickSheet,
+  getTransactions,
+  recordPayment,
+  type PaymentInput,
+} from '../../lib/tauriClient';
 import { Button, Input, Label } from '../../components/ui/basic';
-import { formatCurrency, safeFormatDate } from '../../lib/utils';
-import { format, getDate, startOfMonth, setDate } from 'date-fns';
 import { useAuth } from '../../lib/AuthContext';
+import { Modal } from './Members';
+import { calculatePenalty } from '../../lib/loanCalc';
+import { formatCurrency, safeFormatDate } from '../../lib/utils';
+
+function currentMonth(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+type Tab = 'list' | 'tick';
 
 export function Transactions() {
   const { user } = useAuth();
-  const [members, setMembers] = useState<any[]>([]);
-  const [transactions, setTransactions] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const qc = useQueryClient();
 
-  // Filter State
-  const [filterMonth, setFilterMonth] = useState(format(new Date(), 'yyyy-MM'));
-  const [filterMember, setFilterMember] = useState('All');
+  const [month, setMonth] = useState(currentMonth());
+  const [tab, setTab] = useState<Tab>('list');
+  const [showRecord, setShowRecord] = useState(false);
 
-  // Form State
-  const [selectedMemberId, setSelectedMemberId] = useState('');
-  const [amount, setAmount] = useState('');
-  const [paymentDate, setPaymentDate] = useState(format(new Date(), 'yyyy-MM-dd'));
-  const [formLoading, setFormLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [penaltySettings, setPenaltySettings] = useState({ percentage: 5, dueDay: 15, gracePeriod: 3 });
-
-  useEffect(() => {
-    fetchData();
-  }, []);
-
-  const fetchData = async () => {
-    setLoading(true);
-    try {
-      // Fetch settings
-      const { data: settingsData } = await supabase.from('settings').select('*');
-      if (settingsData) {
-        const penaltyPct = settingsData.find(s => s.key === 'penalty_percentage')?.value || 5;
-        const gracePeriod = settingsData.find(s => s.key === 'grace_period_days')?.value || 3;
-        let dueDay = settingsData.find(s => s.key === 'monthly_due_day')?.value || 15;
-
-        setPenaltySettings({ percentage: Number(penaltyPct), dueDay: Number(dueDay), gracePeriod: Number(gracePeriod) });
-      }
-
-      // Fetch members (Cat A and C only for installments)
-      const { data: membersData } = await supabase
-        .from('members')
-        .select('id, member_code, category, monthly_installment, profiles(full_name)')
-        .in('category', ['A', 'C'])
-        .eq('status', 'active');
-      if (membersData) setMembers(membersData);
-
-      // Fetch recent transactions
-      const { data: txData } = await supabase
-        .from('savings_installments')
-        .select('*, members(member_code, category, profiles(full_name, photo_url))')
-        .order('created_at', { ascending: false })
-        .limit(50);
-      if (txData) setTransactions(txData);
-    } catch (err) {
-      console.error('Error fetching data:', err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleAddTransaction = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormLoading(true);
-    setError('');
-
-    try {
-      const member = members.find(m => m.id === selectedMemberId);
-      if (!member) throw new Error('Please select a member');
-      if (!paymentDate) throw new Error('Please select a payment date');
-
-      const payDate = new Date(paymentDate);
-      if (isNaN(payDate.getTime())) throw new Error('Invalid payment date');
-
-      const dayOfMonth = getDate(payDate);
-      
-      // Calculate penalty for Cat C if paid after due date + grace period
-      let penalty = 0;
-      let dueDay = Number(penaltySettings?.dueDay);
-      if (isNaN(dueDay) || dueDay < 1 || dueDay > 31) dueDay = 15;
-      
-      let penaltyPct = Number(penaltySettings?.percentage);
-      if (isNaN(penaltyPct) || penaltyPct < 0) penaltyPct = 2;
-      
-      let gracePeriod = Number(penaltySettings?.gracePeriod);
-      if (isNaN(gracePeriod) || gracePeriod < 0) gracePeriod = 3;
-
-      if (member.category === 'C' && dayOfMonth > (dueDay + gracePeriod)) {
-        penalty = (Number(amount) * penaltyPct) / 100;
-      }
-
-      const monthYear = startOfMonth(payDate);
-      const dueDate = setDate(monthYear, dueDay);
-      // Random suffix prevents UNIQUE-constraint collisions when two admins
-      // record a payment in the same second.
-      const suffix = Math.random().toString(36).slice(2, 6).toUpperCase();
-      const receiptNumber = `RCPT-${format(new Date(), 'yyyyMMddHHmmss')}-${suffix}`;
-
-      const insertData: any = {
-        member_id: selectedMemberId,
-        amount: Number(amount),
-        penalty: penalty,
-        payment_date: paymentDate,
-        due_date: format(dueDate, 'yyyy-MM-dd'),
-        receipt_number: receiptNumber,
-        month_year: format(monthYear, 'yyyy-MM-dd'),
-      };
-
-      // Only add created_by if it's a valid UUID (not a mock ID like 'admin-1')
-      if (user?.id && user.id.length > 20) {
-        insertData.created_by = user.id;
-      }
-
-      const { error: insertError } = await supabase
-        .from('savings_installments')
-        .insert(insertData);
-
-      if (insertError) throw insertError;
-
-      setIsAddModalOpen(false);
-      fetchData(); // Refresh
-      setSelectedMemberId(''); setAmount(''); setPaymentDate(format(new Date(), 'yyyy-MM-dd'));
-    } catch (err: any) {
-      setError(err.message || 'Failed to add transaction');
-    } finally {
-      setFormLoading(false);
-    }
-  };
-
-  const filteredTransactions = transactions.filter(tx => {
-    const txDate = tx.payment_date ? new Date(tx.payment_date) : new Date();
-    const safeTxDate = isNaN(txDate.getTime()) ? new Date() : txDate;
-    const txMonth = format(safeTxDate, 'yyyy-MM');
-    const matchesMonth = filterMonth === '' || txMonth === filterMonth;
-    const matchesMember = filterMember === 'All' || tx.member_id === filterMember;
-    return matchesMonth && matchesMember;
+  const txns = useQuery({
+    queryKey: ['transactions', month],
+    queryFn: () => getTransactions(month),
   });
 
+  const tick = useQuery({
+    queryKey: ['tick-sheet', month],
+    queryFn: () => getTickSheet(month),
+    enabled: tab === 'tick',
+  });
+
+  const defaulters = useQuery({
+    queryKey: ['defaulters', month],
+    queryFn: () => getDefaulters(month),
+  });
+
+  const totals = useMemo(() => {
+    const arr = txns.data ?? [];
+    const amount = arr.reduce((s, t) => s + t.amount, 0);
+    const penalty = arr.reduce((s, t) => s + t.penalty, 0);
+    return { count: arr.length, amount, penalty };
+  }, [txns.data]);
+
   return (
-    <div className="p-6 space-y-6">
-      <div className="flex justify-between items-center">
-        <h2 className="text-2xl font-bold text-gray-800">Savings Transactions</h2>
-        <Button onClick={() => setIsAddModalOpen(true)} className="gap-2">
-          <i className="fas fa-plus"></i> Record Installment
-        </Button>
-      </div>
-
-      {/* Filters */}
-      <div className="flex flex-col sm:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-gray-100">
-        <div className="w-full sm:w-48">
-          <Label className="text-xs text-gray-500 mb-1 block">Month</Label>
-          <Input 
-            type="month" 
-            value={filterMonth} 
-            onChange={(e) => setFilterMonth(e.target.value)} 
-            className="w-full"
-          />
+    <div className="space-y-5">
+      <header className="flex items-end justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-[#0b3b2f]">Collections</h1>
+          <p className="text-sm text-gray-500 mt-1">
+            {totals.count} payment{totals.count === 1 ? '' : 's'} ·{' '}
+            {formatCurrency(totals.amount)} collected
+            {totals.penalty > 0 && <> · {formatCurrency(totals.penalty)} penalty</>}
+          </p>
         </div>
-        <div className="flex-1">
-          <Label className="text-xs text-gray-500 mb-1 block">Member</Label>
-          <select
-            value={filterMember}
-            onChange={(e) => setFilterMember(e.target.value)}
-            className="w-full px-4 py-2 rounded-lg border border-gray-200 focus:outline-none focus:ring-2 focus:ring-[#1e5a48] focus:border-transparent bg-white"
-          >
-            <option value="All">All Members</option>
-            {members.map(m => (
-              <option key={m.id} value={m.id}>
-                {m.member_code} - {m.profiles?.full_name}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* Transactions Table */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-gray-50 text-gray-600">
-              <tr>
-                <th className="p-4 font-medium">Date</th>
-                <th className="p-4 font-medium">Receipt No</th>
-                <th className="p-4 font-medium">Member</th>
-                <th className="p-4 font-medium text-right">Amount</th>
-                <th className="p-4 font-medium text-right">Penalty</th>
-                <th className="p-4 font-medium text-right">Total</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-50">
-              {loading ? (
-                <tr><td colSpan={6} className="p-8 text-center text-gray-500">Loading...</td></tr>
-              ) : filteredTransactions.length === 0 ? (
-                <tr><td colSpan={6} className="p-8 text-center text-gray-500">No transactions found for selected filters.</td></tr>
-              ) : (
-                filteredTransactions.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-gray-50">
-                    <td className="p-4">{safeFormatDate(tx.payment_date)}</td>
-                    <td className="p-4 font-mono text-xs text-gray-500">{tx.receipt_number}</td>
-                    <td className="p-4">
-                      <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-full bg-[#1e5a48]/10 flex items-center justify-center text-[#1e5a48] overflow-hidden border border-[#1e5a48]/10 shrink-0">
-                          {(() => {
-                            const profile = Array.isArray(tx.members?.profiles) ? tx.members?.profiles[0] : tx.members?.profiles;
-                            const photoUrl = profile?.photo_url;
-                            if (photoUrl) {
-                              return (
-                                <img 
-                                  src={photoUrl} 
-                                  alt={profile?.full_name || 'Member'} 
-                                  className="w-full h-full object-cover"
-                                  referrerPolicy="no-referrer"
-                                  loading="lazy"
-                                />
-                              );
-                            }
-                            return <i className="fas fa-user"></i>;
-                          })()}
-                        </div>
-                        <div>
-                          <p className="font-bold text-gray-800">
-                            {Array.isArray(tx.members?.profiles) ? tx.members?.profiles[0]?.full_name : tx.members?.profiles?.full_name}
-                          </p>
-                          <p className="text-xs font-mono text-[#1e5a48]">{tx.members?.member_code}</p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="p-4 text-right font-medium text-green-600">{formatCurrency(tx.amount)}</td>
-                    <td className="p-4 text-right text-red-500">{tx.penalty > 0 ? formatCurrency(tx.penalty) : '-'}</td>
-                    <td className="p-4 text-right font-bold">{formatCurrency(Number(tx.amount) + Number(tx.penalty))}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Add Transaction Modal */}
-      {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden flex flex-col">
-            <div className="p-5 border-b flex justify-between items-center bg-[#0b3b2f] text-white">
-              <h3 className="font-bold text-lg">Record Installment</h3>
-              <button onClick={() => setIsAddModalOpen(false)} className="text-white/70 hover:text-white">
-                <i className="fas fa-times text-xl"></i>
-              </button>
-            </div>
-            
-            <div className="p-6 overflow-y-auto">
-              {error && <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-lg text-sm border border-red-100">{error}</div>}
-              
-              <form onSubmit={handleAddTransaction} className="space-y-4">
-                <div className="space-y-2">
-                  <Label>Select Member (Cat A & C only)</Label>
-                  <select 
-                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                    value={selectedMemberId} 
-                    onChange={(e) => {
-                      const newMemberId = e.target.value;
-                      setSelectedMemberId(newMemberId);
-                      const selectedMember = members.find(m => m.id === newMemberId);
-                      if (selectedMember && selectedMember.monthly_installment) {
-                        setAmount(selectedMember.monthly_installment.toString());
-                      } else {
-                        setAmount('');
-                      }
-                    }}
-                    required
-                  >
-                    <option value="">-- Select Member --</option>
-                    {members.map(m => (
-                      <option key={m.id} value={m.id}>
-                        {m.member_code} - {m.profiles?.full_name} (Cat {m.category})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="space-y-2">
-                  <Label>Payment Date</Label>
-                  <Input type="date" value={paymentDate} onChange={(e) => setPaymentDate(e.target.value)} required />
-                  <p className="text-xs text-gray-500">Penalty of {penaltySettings.percentage}% will be auto-applied if date is after the {penaltySettings.dueDay + penaltySettings.gracePeriod}th ({penaltySettings.dueDay}th + {penaltySettings.gracePeriod} days grace).</p>
-                </div>
-
-                <div className="space-y-2">
-                  <Label>Installment Amount (₹)</Label>
-                  <Input type="number" value={amount} onChange={(e) => setAmount(e.target.value)} required min="1" />
-                </div>
-
-                <div className="pt-4">
-                  <Button type="submit" className="w-full" disabled={formLoading}>
-                    {formLoading ? 'Recording...' : 'Record Transaction'}
-                  </Button>
-                </div>
-              </form>
-            </div>
+        <div className="flex gap-2 items-end">
+          <div>
+            <Label htmlFor="month-pick">Month</Label>
+            <Input
+              id="month-pick"
+              type="month"
+              value={month}
+              onChange={(e) => setMonth(e.target.value)}
+            />
           </div>
+          <Button onClick={() => setShowRecord(true)}>
+            <i className="fas fa-plus mr-2" aria-hidden /> Record payment
+          </Button>
         </div>
+      </header>
+
+      <div className="bg-white rounded-2xl border border-gray-100 shadow">
+        <div className="flex border-b border-gray-200">
+          <TabBtn active={tab === 'list'} onClick={() => setTab('list')}>
+            Transactions
+          </TabBtn>
+          <TabBtn active={tab === 'tick'} onClick={() => setTab('tick')}>
+            Tick sheet
+          </TabBtn>
+        </div>
+
+        {tab === 'list' && (
+          <div className="p-4">
+            {txns.isLoading ? (
+              <Spinner />
+            ) : txns.isError ? (
+              <ErrorMsg msg="Failed to load transactions." />
+            ) : (txns.data ?? []).length === 0 ? (
+              <p className="py-8 text-center text-gray-500">
+                No transactions in {month}.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-xs uppercase tracking-wider text-gray-500 border-b border-gray-200">
+                      <th className="py-2 px-3">Receipt</th>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Member</th>
+                      <th className="py-2 px-3 text-right">Amount</th>
+                      <th className="py-2 px-3 text-right">Penalty</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(txns.data ?? []).map((t) => (
+                      <tr key={t.id} className="border-b border-gray-100">
+                        <td className="py-2 px-3 font-mono text-xs">{t.receipt_no}</td>
+                        <td className="py-2 px-3">{safeFormatDate(t.txn_date)}</td>
+                        <td className="py-2 px-3">#{t.member_id}</td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {formatCurrency(t.amount)}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {t.penalty > 0 ? formatCurrency(t.penalty) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'tick' && (
+          <div className="p-4">
+            {tick.isLoading ? (
+              <Spinner />
+            ) : tick.isError ? (
+              <ErrorMsg msg="Failed to load tick sheet." />
+            ) : (tick.data ?? []).length === 0 ? (
+              <p className="py-8 text-center text-gray-500">No active members.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-xs uppercase tracking-wider text-gray-500 border-b border-gray-200">
+                      <th className="py-2 px-3">Code</th>
+                      <th className="py-2 px-3">Name</th>
+                      <th className="py-2 px-3 text-right">Expected</th>
+                      <th className="py-2 px-3 text-right">Paid</th>
+                      <th className="py-2 px-3 text-right">Penalty</th>
+                      <th className="py-2 px-3 text-center">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(tick.data ?? []).map((r) => (
+                      <tr key={r.member_id} className="border-b border-gray-100">
+                        <td className="py-2 px-3 font-mono text-xs">{r.member_code}</td>
+                        <td className="py-2 px-3">{r.name}</td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {formatCurrency(r.expected)}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {r.is_paid ? formatCurrency(r.paid) : '—'}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-nums">
+                          {r.penalty > 0 ? formatCurrency(r.penalty) : '—'}
+                        </td>
+                        <td className="py-2 px-3 text-center">
+                          {r.is_paid ? (
+                            <span className="text-green-600">
+                              <i className="fas fa-check" aria-hidden /> Paid
+                            </span>
+                          ) : (
+                            <span className="text-amber-600">Pending</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="bg-white rounded-2xl border border-gray-100 shadow p-5">
+        <h2 className="text-lg font-semibold text-[#0b3b2f] mb-2">
+          Defaulters in {month} ({defaulters.data?.length ?? 0})
+        </h2>
+        {(defaulters.data ?? []).length === 0 ? (
+          <p className="text-sm text-gray-500">No defaulters this month.</p>
+        ) : (
+          <ul className="grid grid-cols-2 md:grid-cols-3 gap-2 text-sm">
+            {(defaulters.data ?? []).map((m) => (
+              <li key={m.id} className="border border-gray-200 rounded-md px-3 py-2">
+                <p className="font-medium">{m.name}</p>
+                <p className="text-xs text-gray-500">{m.member_code}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {showRecord && (
+        <RecordPaymentModal
+          month={month}
+          onClose={() => setShowRecord(false)}
+          onDone={() => {
+            qc.invalidateQueries({ queryKey: ['transactions'] });
+            qc.invalidateQueries({ queryKey: ['tick-sheet'] });
+            qc.invalidateQueries({ queryKey: ['defaulters'] });
+            qc.invalidateQueries({ queryKey: ['dashboard-kpis'] });
+          }}
+          performedBy={user?.id}
+        />
       )}
     </div>
   );
 }
+
+function RecordPaymentModal({
+  month,
+  onClose,
+  onDone,
+  performedBy,
+}: {
+  month: string;
+  onClose: () => void;
+  onDone: () => void;
+  performedBy?: number;
+}) {
+  const qc = useQueryClient();
+  const members = useQuery({ queryKey: ['members', '', ''], queryFn: () => getMembers() });
+  const settings = useQuery({ queryKey: ['settings'], queryFn: getSettings });
+
+  const [memberId, setMemberId] = useState<number | ''>('');
+  const [amount, setAmount] = useState('');
+  const [txnDate, setTxnDate] = useState(new Date().toISOString().slice(0, 10));
+  const [monthFor, setMonthFor] = useState(month);
+  const [notes, setNotes] = useState('');
+  const [error, setError] = useState<string | null>(null);
+
+  // Auto-fill expected amount + auto-compute penalty based on settings.
+  const selected = useMemo(
+    () => (members.data ?? []).find((m) => m.id === memberId),
+    [members.data, memberId],
+  );
+
+  const penalty = useMemo(() => {
+    if (!selected || !amount || !txnDate) return 0;
+    const grace = parseInt(settings.data?.grace_period_days ?? '5', 10);
+    const pct = parseFloat(settings.data?.penalty_percent ?? '2');
+    // Due day = day-of-month of join_date.
+    const join = new Date(selected.join_date);
+    const dueDay = isNaN(join.getTime()) ? 1 : join.getDate();
+    return calculatePenalty(parseFloat(amount), dueDay, new Date(txnDate), grace, pct);
+  }, [selected, amount, txnDate, settings.data]);
+
+  const recordMut = useMutation({
+    mutationFn: (input: PaymentInput) => recordPayment(input),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      onDone();
+      onClose();
+    },
+    onError: (e: unknown) =>
+      setError(typeof e === 'string' ? e : (e as Error)?.message ?? 'Failed to record'),
+  });
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (!memberId) {
+      setError('Pick a member.');
+      return;
+    }
+    if (!amount || parseFloat(amount) <= 0) {
+      setError('Amount must be positive.');
+      return;
+    }
+    recordMut.mutate({
+      member_id: memberId,
+      txn_date: txnDate,
+      amount: parseFloat(amount),
+      penalty,
+      month_for: monthFor,
+      notes: notes.trim() || null,
+      recorded_by: performedBy,
+    });
+  };
+
+  return (
+    <Modal title="Record payment" onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        <div className="space-y-1.5">
+          <Label>Member *</Label>
+          <select
+            value={memberId}
+            onChange={(e) => {
+              const v = e.target.value;
+              setMemberId(v === '' ? '' : Number(v));
+              const m = (members.data ?? []).find((x) => x.id === Number(v));
+              if (m && !amount) setAmount(String(m.fixed_monthly_amount));
+            }}
+            className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+          >
+            <option value="">— Select —</option>
+            {(members.data ?? [])
+              .filter((m) => m.is_active === 1)
+              .map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.member_code} — {m.name}
+                </option>
+              ))}
+          </select>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="space-y-1.5">
+            <Label>Date *</Label>
+            <Input type="date" value={txnDate} onChange={(e) => setTxnDate(e.target.value)} />
+          </div>
+          <div className="space-y-1.5">
+            <Label>For month (YYYY-MM) *</Label>
+            <Input type="month" value={monthFor} onChange={(e) => setMonthFor(e.target.value)} />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Amount *</Label>
+            <Input
+              type="number"
+              min={0}
+              step={0.01}
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Penalty (auto)</Label>
+            <Input value={penalty.toFixed(2)} readOnly className="bg-gray-50" />
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label>Notes</Label>
+          <Input value={notes} onChange={(e) => setNotes(e.target.value)} />
+        </div>
+
+        {error && (
+          <div className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+            {error}
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 pt-2">
+          <Button type="button" variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button type="submit" disabled={recordMut.isPending}>
+            {recordMut.isPending ? 'Recording…' : 'Record'}
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function TabBtn({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
+        active
+          ? 'border-[#1e5a48] text-[#1e5a48]'
+          : 'border-transparent text-gray-500 hover:text-gray-800'
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Spinner() {
+  return (
+    <div className="py-12 text-center text-gray-400">
+      <i className="fas fa-spinner fa-spin text-2xl" aria-hidden />
+    </div>
+  );
+}
+
+function ErrorMsg({ msg }: { msg: string }) {
+  return <p className="text-sm text-red-600 py-2">{msg}</p>;
+}
+
+export default Transactions;
