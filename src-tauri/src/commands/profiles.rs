@@ -115,7 +115,7 @@ pub async fn list_profiles(app: AppHandle) -> Result<Vec<Profile>, String> {
         .profiles
         .into_iter()
         .map(|p| Profile {
-            is_active: active_id.as_deref() == Some(&p.id),
+            is_active: active_id.as_deref() == Some(p.id.as_str()),
             id: p.id,
             name: p.name,
             db_filename: p.db_filename,
@@ -139,7 +139,11 @@ pub async fn list_profiles(app: AppHandle) -> Result<Vec<Profile>, String> {
 /// activate it (which triggers a restart).
 #[tauri::command]
 pub async fn create_profile(app: AppHandle, org_name: String) -> Result<Profile, String> {
-    let name = org_name.trim();
+    // Owned String — no `&str` borrow held across the .await below. The Tauri
+    // command macro requires the future to be Send + 'static, and a borrowed
+    // &str from a function parameter can't satisfy that across an .await
+    // boundary.
+    let name: String = org_name.trim().to_string();
     if name.is_empty() {
         return Err("organisation name is required".into());
     }
@@ -154,15 +158,17 @@ pub async fn create_profile(app: AppHandle, org_name: String) -> Result<Profile,
         // No migrations needed — they've already been applied to default.db.
         "default.db".to_string()
     } else {
-        // Subsequent: fresh per-profile db.
+        // Subsequent: fresh per-profile db. init_new_profile_db takes an
+        // OWNED PathBuf (not &Path) so the future doesn't borrow a temporary
+        // across .await — same Send + 'static reasoning as for `name` above.
         let filename = format!("{id}.db");
-        init_new_profile_db(&dir.join(&filename)).await?;
+        init_new_profile_db(dir.join(&filename)).await?;
         filename
     };
 
     let stored = StoredProfile {
         id: id.clone(),
-        name: name.to_string(),
+        name: name.clone(),
         db_filename: db_filename.clone(),
         created_at: now.clone(),
         last_used: now.clone(),
@@ -178,11 +184,11 @@ pub async fn create_profile(app: AppHandle, org_name: String) -> Result<Profile,
 
     Ok(Profile {
         id: id.clone(),
-        name: name.to_string(),
+        name,
         db_filename,
         created_at: now.clone(),
         last_used: now,
-        is_active: registry.active.as_deref() == Some(&id),
+        is_active: registry.active.as_deref() == Some(id.as_str()),
     })
 }
 
@@ -252,7 +258,10 @@ pub async fn switch_profile(app: AppHandle, profile_id: String) -> Result<bool, 
 
 // ── Internals ────────────────────────────────────────────────────
 
-async fn init_new_profile_db(path: &Path) -> Result<(), String> {
+// Takes PathBuf by value (not &Path) so the returned future doesn't borrow
+// the caller's stack. This keeps the future Send + 'static, which the Tauri
+// command macro requires when this is called from a #[tauri::command] fn.
+async fn init_new_profile_db(path: PathBuf) -> Result<(), String> {
     let url = format!("sqlite://{}", path.to_string_lossy());
     let opts = SqliteConnectOptions::from_str(&url)
         .map_err(|e| format!("invalid sqlite url {url}: {e}"))?
