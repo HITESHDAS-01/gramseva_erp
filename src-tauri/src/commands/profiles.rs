@@ -273,7 +273,9 @@ async fn init_new_profile_db(path: PathBuf) -> Result<(), String> {
         .connect_with(opts)
         .await
         .map_err(|e| format!("failed to open new profile db: {e}"))?;
-    db::run_migrations(&pool).await?;
+    // run_migrations takes the pool by value; clone the Arc so we keep the
+    // original to call pool.close() after migrations finish.
+    db::run_migrations(pool.clone()).await?;
     pool.close().await;
     Ok(())
 }

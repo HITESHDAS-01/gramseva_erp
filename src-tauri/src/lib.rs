@@ -16,7 +16,9 @@ pub fn run() {
                 let pool = db::create_pool(&handle)
                     .await
                     .expect("failed to open sqlite database");
-                db::run_migrations(&pool)
+                // run_migrations takes the pool by value (Arc clone is cheap);
+                // we keep the original for handle.manage().
+                db::run_migrations(pool.clone())
                     .await
                     .expect("failed to run database migrations");
                 handle.manage(pool);
