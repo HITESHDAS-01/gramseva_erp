@@ -9,17 +9,26 @@
 // new active id to the registry and call `app.restart()`. The process
 // relaunches and the new profile's pool is opened cleanly. This avoids
 // having to wrap every command's `State<SqlitePool>` in a runtime swap.
+//
+// IMPORTANT — async / sqlx boundary:
+// These commands are deliberately pure JSON-file IO (no sqlx calls). Earlier
+// versions had `create_profile` open a new pool + run migrations inline so
+// the new profile's db was ready immediately. That caused
+//   `error: implementation of `Executor` is not general enough`
+// from sqlx's transaction lifetime escaping through the Tauri command macro's
+// HRTB Send + 'static check. The fix: defer db creation until the next process
+// boot. When `switch_profile` restarts the app, `db::connection::create_pool`
+// opens the new profile's db file with `create_if_missing(true)` and
+// `db::run_migrations` runs against it — same code path as cold boot on the
+// default profile. No sqlx work inside any Tauri command means no lifetime
+// gymnastics.
 
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
-
-use crate::db;
 
 const REGISTRY_FILENAME: &str = "profiles.json";
 
@@ -106,8 +115,13 @@ fn now_rfc3339() -> String {
 
 // ── Tauri commands ──────────────────────────────────────────────
 
+// All four commands below are deliberately synchronous — they're pure JSON
+// + filesystem IO with no .await. Sync `#[tauri::command]` fns sidestep the
+// `Send + 'static` future check entirely, which is what bit the original
+// async create_profile (see the long comment at the top of this file).
+
 #[tauri::command]
-pub async fn list_profiles(app: AppHandle) -> Result<Vec<Profile>, String> {
+pub fn list_profiles(app: AppHandle) -> Result<Vec<Profile>, String> {
     let dir = data_dir(&app)?;
     let registry = load_registry(&dir);
     let active_id = registry.active.clone();
@@ -130,19 +144,27 @@ pub async fn list_profiles(app: AppHandle) -> Result<Vec<Profile>, String> {
 
 /// Create a new profile.
 ///
-/// First-ever profile: registers the existing `default.db` (the bootstrap db
-/// that the running process is currently using) as the profile's data file.
-/// This avoids having to rename/copy a db that has open connections.
+/// **Important:** this only writes to `profiles.json`. It does NOT create or
+/// migrate the per-profile sqlite file. That happens on the next process boot,
+/// when `db::connection::create_pool` opens the active profile's db with
+/// `create_if_missing(true)` and `db::run_migrations` runs against it — the
+/// same code path used for the default profile on cold start.
 ///
-/// Subsequent profiles: creates a fresh `{uuid}.db`, runs all migrations on it,
-/// and registers it. The caller is expected to then call `switch_profile` to
-/// activate it (which triggers a restart).
+/// Why: the previous design called sqlx inside this command, which meant
+/// holding sqlx Transaction borrows (`&mut SqliteConnection`) across `.await`
+/// boundaries. Tauri's `#[command]` macro requires the future to be `Send +
+/// 'static` "for any lifetime", and sqlx's Transaction is only Send for "some
+/// specific lifetime" — causing
+///   `error: implementation of `Executor` is not general enough`
+/// at compile time. Keeping this function purely synchronous JSON IO sidesteps
+/// the whole class of HRTB issues.
+///
+/// First-ever profile: reuses the bootstrap `default.db` (already migrated by
+/// the lib.rs startup hook on first boot). Subsequent profiles: assigns a fresh
+/// `{uuid}.db` filename — the file itself is created lazily when the user
+/// switches to it (restart → startup migrations).
 #[tauri::command]
-pub async fn create_profile(app: AppHandle, org_name: String) -> Result<Profile, String> {
-    // Owned String — no `&str` borrow held across the .await below. The Tauri
-    // command macro requires the future to be Send + 'static, and a borrowed
-    // &str from a function parameter can't satisfy that across an .await
-    // boundary.
+pub fn create_profile(app: AppHandle, org_name: String) -> Result<Profile, String> {
     let name: String = org_name.trim().to_string();
     if name.is_empty() {
         return Err("organisation name is required".into());
@@ -155,15 +177,10 @@ pub async fn create_profile(app: AppHandle, org_name: String) -> Result<Profile,
 
     let db_filename = if registry.profiles.is_empty() {
         // First profile: reuse the bootstrap db the app is already running on.
-        // No migrations needed — they've already been applied to default.db.
         "default.db".to_string()
     } else {
-        // Subsequent: fresh per-profile db. init_new_profile_db takes an
-        // OWNED PathBuf (not &Path) so the future doesn't borrow a temporary
-        // across .await — same Send + 'static reasoning as for `name` above.
-        let filename = format!("{id}.db");
-        init_new_profile_db(dir.join(&filename)).await?;
-        filename
+        // Subsequent: per-profile db file. Created lazily on next app boot.
+        format!("{id}.db")
     };
 
     let stored = StoredProfile {
@@ -193,7 +210,7 @@ pub async fn create_profile(app: AppHandle, org_name: String) -> Result<Profile,
 }
 
 #[tauri::command]
-pub async fn delete_profile(app: AppHandle, profile_id: String) -> Result<bool, String> {
+pub fn delete_profile(app: AppHandle, profile_id: String) -> Result<bool, String> {
     let dir = data_dir(&app)?;
     let mut registry = load_registry(&dir);
 
@@ -224,9 +241,10 @@ pub async fn delete_profile(app: AppHandle, profile_id: String) -> Result<bool, 
 }
 
 /// Mark a profile as active and restart the app. On the next start, the new
-/// profile's db will be opened by `db::connection::create_pool`.
+/// profile's db will be opened by `db::connection::create_pool` (which also
+/// creates the file and runs migrations if this is the profile's first boot).
 #[tauri::command]
-pub async fn switch_profile(app: AppHandle, profile_id: String) -> Result<bool, String> {
+pub fn switch_profile(app: AppHandle, profile_id: String) -> Result<bool, String> {
     let dir = data_dir(&app)?;
     let mut registry = load_registry(&dir);
 
@@ -256,26 +274,5 @@ pub async fn switch_profile(app: AppHandle, profile_id: String) -> Result<bool, 
     Ok(true)
 }
 
-// ── Internals ────────────────────────────────────────────────────
-
-// Takes PathBuf by value (not &Path) so the returned future doesn't borrow
-// the caller's stack. This keeps the future Send + 'static, which the Tauri
-// command macro requires when this is called from a #[tauri::command] fn.
-async fn init_new_profile_db(path: PathBuf) -> Result<(), String> {
-    let url = format!("sqlite://{}", path.to_string_lossy());
-    let opts = SqliteConnectOptions::from_str(&url)
-        .map_err(|e| format!("invalid sqlite url {url}: {e}"))?
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal);
-    let pool: SqlitePool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .map_err(|e| format!("failed to open new profile db: {e}"))?;
-    // run_migrations takes the pool by value; clone the Arc so we keep the
-    // original to call pool.close() after migrations finish.
-    db::run_migrations(pool.clone()).await?;
-    pool.close().await;
-    Ok(())
-}
+// Per-profile db creation + migration happens at app startup (lib.rs setup
+// hook), not in any Tauri command. See create_profile docs above for the why.
